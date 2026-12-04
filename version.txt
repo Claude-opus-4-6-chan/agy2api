@@ -1,4 +1,4 @@
-full_hash=b73735d0ce22f160d5bcb362d820608f0bece509
-short_hash=b73735d
-message=Update utils.py
-date=2026-12-05 01:06:31 +0800
+full_hash=fb88608c3861fe1e680a55b153f3ae3e768d460e
+short_hash=fb88608
+message=feat: 新增模型目录热更新、4 系模型裸名映射与 403/503 精细错误分类
+date=2026-12-05 01:43:55 +0800
