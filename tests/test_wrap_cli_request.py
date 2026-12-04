@@ -131,7 +131,7 @@ async def test_labels_and_request_type_unchanged():
         "used_claude_conservative",
         "used_non_gemini_model",
     ]
-    assert labels["model_enum"] == MODEL
+    assert labels["model_enum"] == "MODEL_PLACEHOLDER_M437"
     assert labels["used_claude"] == "false"
     assert labels["used_non_gemini_model"] == "false"
     # 无 tools 且无工具交互 → chat

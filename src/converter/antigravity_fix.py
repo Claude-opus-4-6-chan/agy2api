@@ -24,6 +24,7 @@ from config import (
     rewrite_model_name,
 )
 from src.converter.thoughtSignature_fix import SKIP_THOUGHT_SIGNATURE_VALIDATOR
+from src.model_catalog import get_model_max_output_tokens
 
 # ==================== 常量配置 ====================
 
@@ -625,8 +626,12 @@ class ModelProfile:
 
 
 # 精确别名: 客户端模型名 -> 后端真实 ID
+# 4 系上游目录仅下发档位化 ID（无裸名），且 carbon 无 -xhigh
 _UPSTREAM_ALIASES: Dict[str, str] = {
-    # gemini-3.1-pro-* 已从上游模型列表下线，别名已删除
+    "gemini-4-hydrogen": "gemini-4-hydrogen-high",
+    "gemini-4-carbon": "gemini-4-carbon-high",
+    "gemini-4-carbon-xhigh": "gemini-4-carbon-high",
+    "gemini-4-neon": "gemini-4-neon-high",
 }
 
 
@@ -1080,9 +1085,14 @@ def _normalize_generation_config(
                 thinking_config["thinkingBudget"] = CLAUDE_MIN_THINKING_BUDGET
 
     # 官方标配 maxOutputTokens（在 thinkingConfig 剔除/钳制之后补齐）：
-    # Claude 64000（严禁超 64k），Gemini 家族 65536
+    # 优先使用模型目录声明（如 4 系 262144、Claude 4.6 64000），未收录时回落默认常量
     is_claude_model = is_claude or "claude" in (upstream or "").lower()
-    default_max_output = CLAUDE_MAX_OUTPUT_TOKENS if is_claude_model else GEMINI_MAX_OUTPUT_TOKENS
+    catalog_max_output = get_model_max_output_tokens(upstream)
+    default_max_output = (
+        catalog_max_output
+        if catalog_max_output is not None
+        else (CLAUDE_MAX_OUTPUT_TOKENS if is_claude_model else GEMINI_MAX_OUTPUT_TOKENS)
+    )
     if generation_config.get("maxOutputTokens") in (None, 65536, 64000):
         generation_config["maxOutputTokens"] = default_max_output
 

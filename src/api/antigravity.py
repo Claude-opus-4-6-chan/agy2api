@@ -30,6 +30,7 @@ from src.credential_manager import (
     update_credential_state,
 )
 from src.httpx_client import stream_post_async, post_async
+from src.model_catalog import get_model_enum, update_from_fetch_models
 from src.models import Model, model_to_dict
 from src.storage.database import get_database
 from src.utils import ANTIGRAVITY_USER_AGENT
@@ -42,6 +43,7 @@ from src.usage_log import (
 from src.request_body_log import record_request_body
 
 # 导入共同的基础功能
+from src.api.error_classifier import classify_403, classify_503
 from src.api.utils import (
     handle_error_with_retry,
     get_retry_config,
@@ -121,7 +123,7 @@ def _build_labels(model: str, trajectory_id: str, step: int) -> Dict[str, str]:
     used_non_gemini = used_claude or "gpt-oss" in model_lower or "grok" in model_lower
     return {
         "last_step_index": str(step),
-        "model_enum": model,
+        "model_enum": get_model_enum(model),
         "request_id": f"{trajectory_id}-{step}",
         "trajectory_id": trajectory_id,
         "used_claude": str(used_claude).lower(),
@@ -649,16 +651,23 @@ async def stream_request(
                     if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
                         log.warning(f"[ANTIGRAVITY STREAM] 流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_body[:500] if error_body else '无'}")
 
-                        # 解析冷却时间
+                        is_global_capacity_503 = (
+                            status_code == 503 and classify_503(error_body).is_model_capacity
+                        )
+                        is_location_403 = (
+                            status_code == 403 and classify_403(error_body).category == "location_restricted"
+                        )
+
+                        # 解析冷却时间（全局模型容量耗尽不把具体账号送入冷却）
                         cooldown_until = None
-                        if (status_code == 429 or status_code == 503) and error_body:
+                        if (status_code == 429 or (status_code == 503 and not is_global_capacity_503)) and error_body:
                             try:
                                 cooldown_until = await parse_and_log_cooldown(error_body)
                             except Exception:
                                 pass
 
                         # 预热下一个凭证
-                        if next_cred_task is None and attempt < max_retries:
+                        if next_cred_task is None and attempt < max_retries and not is_location_403:
                             next_cred_task = asyncio.create_task(
                                 get_valid_credential(
                                     model_name=model_name,
@@ -667,15 +676,26 @@ async def stream_request(
                                 )
                             )
 
-                        # 记录错误并切换凭证
-                        await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                            error_message=error_body
-                        )
+                        # 记录错误（模型全局容量耗尽与地区限制不归咎到具体账号）
+                        if is_global_capacity_503:
+                            log.info(f"[ANTIGRAVITY STREAM] 503 为模型全局容量耗尽，不记入凭证 {current_file} 故障/冷却")
+                        elif not is_location_403:
+                            await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
+                                error_message=error_body
+                            )
                         # 本次上游调用产生一条日志（重试会再各记一条）
                         await _log_stream_result(status_code, False, error_body[:500] or f"HTTP {status_code}")
 
                         # 检查是否应该重试
-                        should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                        should_retry = await handle_error_with_retry(
+                            status_code,
+                            current_file,
+                            retry_config["retry_enabled"],
+                            attempt,
+                            max_retries,
+                            retry_interval,
+                            error_text=error_body,
+                        )
 
                         if should_retry and attempt < max_retries:
                             need_retry = True
@@ -1050,16 +1070,23 @@ async def non_stream_request(
                 if _is_retryable_status(status_code, DISABLE_ERROR_CODES):
                     log.warning(f"[ANTIGRAVITY] 非流式请求失败 (status={status_code}), 凭证: {current_file}, 响应: {error_text[:500] if error_text else '无'}")
 
-                    # 解析冷却时间
+                    is_global_capacity_503 = (
+                        status_code == 503 and classify_503(error_text).is_model_capacity
+                    )
+                    is_location_403 = (
+                        status_code == 403 and classify_403(error_text).category == "location_restricted"
+                    )
+
+                    # 解析冷却时间（全局模型容量耗尽不把具体账号送入冷却）
                     cooldown_until = None
-                    if (status_code == 429 or status_code == 503) and error_text:
+                    if (status_code == 429 or (status_code == 503 and not is_global_capacity_503)) and error_text:
                         try:
                             cooldown_until = await parse_and_log_cooldown(error_text)
                         except Exception:
                             pass
 
                     # 并行预热下一个凭证,不阻塞当前处理
-                    if next_cred_task is None and attempt < max_retries:
+                    if next_cred_task is None and attempt < max_retries and not is_location_403:
                         next_cred_task = asyncio.create_task(
                                 get_valid_credential(
                                     model_name=model_name,
@@ -1068,15 +1095,26 @@ async def non_stream_request(
                                 )
                             )
 
-                    # 记录错误并切换凭证
-                    await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
-                        error_message=error_text
-                    )
+                    # 记录错误（模型全局容量耗尽与地区限制不归咎到具体账号）
+                    if is_global_capacity_503:
+                        log.info(f"[ANTIGRAVITY] 503 为模型全局容量耗尽，不记入凭证 {current_file} 故障/冷却")
+                    elif not is_location_403:
+                        await record_api_call_error(current_file, status_code, cooldown_until, model_name=model_name,
+                            error_message=error_text
+                        )
                     # 本次上游调用产生一条日志（重试会再各记一条）
                     await _log_result(status_code, False, error_message=error_text[:500] or f"HTTP {status_code}")
 
                     # 检查是否应该重试
-                    should_retry = await handle_error_with_retry(status_code, current_file, retry_config["retry_enabled"], attempt, max_retries, retry_interval)
+                    should_retry = await handle_error_with_retry(
+                        status_code,
+                        current_file,
+                        retry_config["retry_enabled"],
+                        attempt,
+                        max_retries,
+                        retry_interval,
+                        error_text=error_text,
+                    )
 
                     if should_retry and attempt < max_retries:
                         need_retry = True
@@ -1168,6 +1206,7 @@ def _extract_model_ids_from_raw(data: Dict[str, Any]) -> List[str]:
     seen: Set[str] = set()
     raw_models = data.get("models") if isinstance(data, dict) else None
     if isinstance(raw_models, dict):
+        update_from_fetch_models(raw_models)
         for model_id in raw_models.keys():
             if not _is_listable_model(model_id):
                 continue

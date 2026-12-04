@@ -17,6 +17,7 @@ from config import (
     get_retry_429_max_retries,
 )
 from log import log
+from src.api.error_classifier import classify_403
 from src.credential_manager import record_api_call_result, set_cred_disabled
 
 
@@ -44,6 +45,7 @@ async def handle_error_with_retry(
     attempt: int,
     max_retries: int,
     retry_interval: float,
+    error_text: Optional[str] = None,
 ) -> bool:
     """
     统一处理错误和重试逻辑
@@ -52,11 +54,24 @@ async def handle_error_with_retry(
     1. 429错误(速率限制)
     2. 503错误(服务不可用)
     3. 500错误(服务临时不可用)
-    4. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置)
+    4. 导致凭证封禁的错误(AUTO_BAN_ERROR_CODES配置)，403 会按响应正文精细区分
 
     Returns:
         bool: True表示需要继续重试，False表示不需要重试
     """
+    # 403 精细分类：避免把需验证 / 地区受限 / 单模型无权误当永久封号
+    if status_code == 403 and error_text:
+        decision = classify_403(error_text)
+        if decision.category != "unknown" and not decision.disable_account:
+            log.warning(
+                f"[403 CLASSIFY] 凭证 {email} 403 归类为 {decision.category}，"
+                f"跳过自动封禁 (retry_switch={decision.retry_switch})"
+            )
+            if decision.retry_switch and retry_enabled and attempt < max_retries:
+                await asyncio.sleep(retry_interval)
+                return True
+            return False
+
     # 优先检查自动封禁
     if await check_should_auto_ban(status_code):
         await handle_auto_ban(status_code, email)
